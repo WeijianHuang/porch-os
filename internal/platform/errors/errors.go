@@ -42,7 +42,7 @@ func WithDetails(e *APIError, details ...Detail) *APIError {
 func mapCode(code string) (int, bool) {
 	switch code {
 	case "INVALID_ARGUMENT", "STATE_UNCHANGED", "SHOP_CONTEXT_REQUIRED", "AUDIT_RETENTION_WINDOW_EXCEEDED",
-		"CARD_INACTIVE", "MEMBER_UNCHANGED":
+		"CARD_INACTIVE", "MEMBER_UNCHANGED", "PAYMENT_METHOD_NOT_FOUND":
 		return http.StatusBadRequest, false
 	case "UNAUTHENTICATED":
 		return http.StatusUnauthorized, false
@@ -55,7 +55,9 @@ func mapCode(code string) (int, bool) {
 	case "EXECUTOR_BUSY", "CARD_HELD", "STAFF_ALREADY_HOLDS_CARD", "CARD_IN_USE", "INSUFFICIENT_BALANCE",
 		"CARD_NOT_HELD", "CARD_BOUND_TO_ORDER", "ROOM_INACTIVE", "ROOM_IN_USE",
 		"GROUP_NOT_OPEN", "GROUP_HAS_UNSETTLED_MEMBERS", "GROUP_HAS_PAID_MEMBERS", "ORDER_SETTLED",
-		"STAFF_INACTIVE", "STAFF_CATEGORY_INACTIVE", "STAFF_CODE_CONFLICT":
+		"STAFF_INACTIVE", "STAFF_CATEGORY_INACTIVE", "STAFF_CODE_CONFLICT",
+		"ORDER_LINE_SERVICE_STARTED", "ORDER_LINE_SERVICE_NOT_ACTIVE", "ORDER_LINE_SERVICE_ACTIVE",
+		"PAYMENT_METHOD_CONFLICT":
 		return http.StatusConflict, false
 	case "NO_PRIMARY_QUEUE", "INVALID_STATE", "EXECUTOR_NOT_FOUND", "SITE_NOT_FOUND", "QUEUE_NOT_FOUND", "AUDIT_ACTOR_MISSING":
 		return http.StatusBadRequest, false
@@ -64,7 +66,8 @@ func mapCode(code string) (int, bool) {
 	case "PRECONDITION_FAILED":
 		return http.StatusPreconditionFailed, false
 	case "UNPROCESSABLE", "ORDER_CARD_REQUIRED", "ORDER_ROOM_REQUIRED",
-		"ORDER_LINE_STAFF_REQUIRED", "STAFF_NOT_QUALIFIED":
+		"ORDER_LINE_STAFF_REQUIRED", "STAFF_NOT_QUALIFIED",
+		"ORDER_LINE_NOT_SERVICE", "ORDER_LINE_NO_DURATION":
 		return http.StatusUnprocessableEntity, false
 	case "RATE_LIMITED":
 		return http.StatusTooManyRequests, true
@@ -103,6 +106,10 @@ var (
 
 	// ADR-0026: shop-scoped staff code stays unique when edited.
 	StaffCodeConflict = New("STAFF_CODE_CONFLICT", "工号在本店已存在")
+
+	// ADR-0033: shop-scoped configurable payment methods.
+	PaymentMethodNotFound = New("PAYMENT_METHOD_NOT_FOUND", "收款方式不存在或已停用")
+	PaymentMethodConflict = New("PAYMENT_METHOD_CONFLICT", "收款方式编码重复、内置项不可删改或已被引用")
 )
 
 // FromPG maps PostgreSQL errors to the frozen contract without leaking text.
@@ -116,6 +123,9 @@ func FromPG(err error) *APIError {
 		case "23505": // unique_violation
 			if pgErr.ConstraintName == "uq_staff_shop_code" {
 				return StaffCodeConflict
+			}
+			if pgErr.ConstraintName == "uq_payment_methods_shop_code" {
+				return PaymentMethodConflict
 			}
 			return Conflict
 		case "23503": // foreign_key_violation

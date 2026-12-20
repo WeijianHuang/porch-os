@@ -235,6 +235,15 @@ func (s *Store) SetOrderLineStaff(
 		Scan(&catalogItemID, &itemType); err != nil {
 		return v, err
 	}
+	// ADR-0032 增补：服务进行中的行不能换人。 executor_state 已绑在原执行者
+	// 身上，就地改派会留下「服务中但明细指向他人」的悬空状态。
+	inService, _, _, err := s.lineInService(ctx, tx, shopID, v.ID, lineNo)
+	if err != nil {
+		return v, err
+	}
+	if inService {
+		return v, errServiceActive
+	}
 	var staffID *int64
 	var staffName *string
 	if staffPub != nil && *staffPub != "" {
@@ -255,9 +264,10 @@ func (s *Store) SetOrderLineStaff(
 		// A service line may explicitly clear its executor while still drafting.
 		staffID, staffName = nil, nil
 	}
+	// 清空改派（staffPub 为 null / 空串）时 staffName 为 nil，快照一并清空，
+	// 避免明细显示「未指定」却仍残留旧姓名；真改派时写入新姓名。
 	tag, err := tx.Exec(ctx, `
-		UPDATE order_lines SET staff_id=$4,
-		  staff_name_snapshot=COALESCE($5, staff_name_snapshot)
+		UPDATE order_lines SET staff_id=$4, staff_name_snapshot=$5
 		WHERE shop_id=$1 AND order_id=$2 AND line_no=$3`,
 		shopID, v.ID, lineNo, staffID, staffName)
 	if err != nil {

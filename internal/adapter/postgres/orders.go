@@ -41,6 +41,11 @@ type Order struct {
 	PaidAmount       string                  `json:"paid_amount,omitempty"`
 	RefundedAmount   string                  `json:"refunded_amount,omitempty"`
 	RefundableAmount string                  `json:"refundable_amount,omitempty"`
+	// CardCrossRoom is a room-popup-only flag (ADR-0031): true when this order's
+	// active card is also held by an unsettled order of a DIFFERENT room in the
+	// same shop. Populated only by ListRoomOrders, omitted by every other
+	// projection. Derived on read, never persisted (no schema change).
+	CardCrossRoom bool `json:"card_cross_room,omitempty"`
 }
 
 // OrderCardRef is the active card binding projection. A released binding is
@@ -85,6 +90,18 @@ type OrderLine struct {
 	Amount            string  `json:"amount"`
 	StaffPublicID     *string `json:"staff_public_id"`
 	StaffNameSnapshot *string `json:"staff_name_snapshot"`
+	// ItemType is the catalogue type of the line ('service' / 'product'). The
+	// console needs it to decide which line actions exist (ADR-0032); it is a
+	// read-time join value, never stored on the line.
+	ItemType string `json:"item_type"`
+	// ADR-0032: service session. Duration is snapshotted for service lines only
+	// (product lines stay null). Started/ended are nil until the action happens;
+	// extra_* accumulate "extend service" actions on the same line.
+	DurationMinutes  *int       `json:"duration_minutes"`
+	ServiceStartedAt *time.Time `json:"service_started_at"`
+	ServiceEndedAt   *time.Time `json:"service_ended_at"`
+	ExtraCount       int        `json:"extra_count"`
+	ExtraMinutes     int        `json:"extra_minutes"`
 }
 
 // GetCursor enables keyset pagination for ListOrders. It is exported so the
@@ -266,9 +283,13 @@ func (s *Store) OrderDetail(ctx context.Context, q DBTX, shopID int64, publicID 
 	}
 	rows, err := q.Query(ctx, `
 		SELECT line_no, catalog_item_public::text, item_name_snapshot, quantity::text,
-		       unit_price::text, amount::text, staff_public::text, staff_name_snapshot
+		       unit_price::text, amount::text, staff_public::text, staff_name_snapshot,
+		       duration_minutes, service_started_at, service_ended_at, extra_count, extra_minutes,
+		       item_type
 		FROM (SELECT l.line_no, c.public_id AS catalog_item_public, l.item_name_snapshot,
 		             l.quantity, l.unit_price, l.amount, l.staff_name_snapshot,
+		             l.duration_minutes, l.service_started_at, l.service_ended_at,
+		             l.extra_count, l.extra_minutes, c.type AS item_type,
 		             (SELECT public_id::text FROM staff WHERE id=l.staff_id) AS staff_public
 		      FROM order_lines l JOIN catalog_items c ON c.id=l.catalog_item_id
 		      WHERE l.shop_id=$1 AND l.order_id=$2) x
@@ -280,8 +301,11 @@ func (s *Store) OrderDetail(ctx context.Context, q DBTX, shopID int64, publicID 
 	for rows.Next() {
 		var l OrderLine
 		var staffPub, staffName sql.NullString
+		var duration sql.NullInt64
+		var started, ended sql.NullTime
 		if err := rows.Scan(&l.LineNo, &l.CatalogItemID, &l.ItemNameSnapshot, &l.Quantity,
-			&l.UnitPrice, &l.Amount, &staffPub, &staffName); err != nil {
+			&l.UnitPrice, &l.Amount, &staffPub, &staffName,
+			&duration, &started, &ended, &l.ExtraCount, &l.ExtraMinutes, &l.ItemType); err != nil {
 			rows.Close()
 			return v, err
 		}
@@ -290,6 +314,18 @@ func (s *Store) OrderDetail(ctx context.Context, q DBTX, shopID int64, publicID 
 		}
 		if staffName.Valid {
 			l.StaffNameSnapshot = &staffName.String
+		}
+		if duration.Valid {
+			d := int(duration.Int64)
+			l.DurationMinutes = &d
+		}
+		if started.Valid {
+			t := utc(started.Time)
+			l.ServiceStartedAt = &t
+		}
+		if ended.Valid {
+			t := utc(ended.Time)
+			l.ServiceEndedAt = &t
 		}
 		v.Lines = append(v.Lines, l)
 	}
@@ -305,6 +341,158 @@ func (s *Store) OrderDetail(ctx context.Context, q DBTX, shopID int64, publicID 
 	d := domorder.DeriveAmounts(paid, refunded)
 	v.PaidAmount, v.RefundedAmount, v.RefundableAmount = d.Paid.String(), d.Refunded.String(), d.Refundable.String()
 	return v, nil
+}
+
+// ListRoomOrders returns the room's unsettled orders with their lines in one
+// batch (ADR-0031). The unsettled predicate is identical to the roomCols
+// occupied projection (ADR-0029) and the settlement check (ADR-0030), so the
+// popup can never disagree with the card colour. lines are loaded with a single
+// order_id=ANY query and folded in memory (DA-01: no N+1). An unknown room or a
+// room with no open orders both yield an empty slice, never a 404 — the popup
+// is a best-effort read from a card that may be stale.
+func (s *Store) ListRoomOrders(ctx context.Context, q DBTX, shopID int64, roomPublicID string) ([]Order, error) {
+	if q == nil {
+		q = s.Pool
+	}
+	out := make([]Order, 0)
+	var roomID int64
+	if err := q.QueryRow(ctx,
+		`SELECT id FROM rooms WHERE shop_id=$1 AND public_id::text=$2`, shopID, roomPublicID).
+		Scan(&roomID); err != nil {
+		if err == pgx.ErrNoRows {
+			return out, nil
+		}
+		return out, err
+	}
+	rows, err := q.Query(ctx, `SELECT `+orderCols+` FROM orders
+		WHERE shop_id=$1 AND room_id=$2 AND deleted_at IS NULL
+		  AND status IN ('draft','open','pending_payment')
+		ORDER BY created_at DESC, id DESC`, shopID, roomID)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		v, err := scanOrder(rows)
+		if err != nil {
+			rows.Close()
+			return out, err
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out, err
+	}
+	rows.Close()
+	if len(out) == 0 {
+		return out, nil
+	}
+	ids := make([]int64, 0, len(out))
+	for _, v := range out {
+		ids = append(ids, v.ID)
+	}
+	lineRows, err := q.Query(ctx, `
+		SELECT l.order_id, l.line_no, c.public_id::text, l.item_name_snapshot,
+		       l.quantity::text, l.unit_price::text, l.amount::text,
+		       (SELECT public_id::text FROM staff WHERE id=l.staff_id), l.staff_name_snapshot,
+		       l.duration_minutes, l.service_started_at, l.service_ended_at,
+		       l.extra_count, l.extra_minutes, c.type
+		FROM order_lines l JOIN catalog_items c ON c.id=l.catalog_item_id
+		WHERE l.shop_id=$1 AND l.order_id=ANY($2)
+		ORDER BY l.order_id, l.line_no`, shopID, ids)
+	if err != nil {
+		return out, err
+	}
+	byOrder := make(map[int64][]OrderLine, len(out))
+	for lineRows.Next() {
+		var orderID int64
+		var l OrderLine
+		var staffPub, staffName sql.NullString
+		var duration sql.NullInt64
+		var started, ended sql.NullTime
+		if err := lineRows.Scan(&orderID, &l.LineNo, &l.CatalogItemID, &l.ItemNameSnapshot,
+			&l.Quantity, &l.UnitPrice, &l.Amount, &staffPub, &staffName,
+			&duration, &started, &ended, &l.ExtraCount, &l.ExtraMinutes, &l.ItemType); err != nil {
+			lineRows.Close()
+			return out, err
+		}
+		if staffPub.Valid {
+			l.StaffPublicID = &staffPub.String
+		}
+		if staffName.Valid {
+			l.StaffNameSnapshot = &staffName.String
+		}
+		if duration.Valid {
+			d := int(duration.Int64)
+			l.DurationMinutes = &d
+		}
+		if started.Valid {
+			t := utc(started.Time)
+			l.ServiceStartedAt = &t
+		}
+		if ended.Valid {
+			t := utc(ended.Time)
+			l.ServiceEndedAt = &t
+		}
+		byOrder[orderID] = append(byOrder[orderID], l)
+	}
+	if err := lineRows.Err(); err != nil {
+		lineRows.Close()
+		return out, err
+	}
+	lineRows.Close()
+	for i := range out {
+		lines := byOrder[out[i].ID]
+		if lines == nil {
+			lines = []OrderLine{}
+		}
+		out[i].Lines = lines
+	}
+	// ADR-0031 increment: flag orders whose active card is ALSO held by an
+	// unsettled order of another room in this shop. One batch DISTINCT query
+	// over the room's own card public ids — no N+1, no schema change. Orders
+	// with no room binding are not "another room", so they are excluded.
+	if len(out) > 0 {
+		cardPublicIDs := make([]string, 0, len(out))
+		for _, v := range out {
+			if v.Card != nil && v.Card.PublicID != "" {
+				cardPublicIDs = append(cardPublicIDs, v.Card.PublicID)
+			}
+		}
+		if len(cardPublicIDs) > 0 {
+			rows, err := q.Query(ctx, `
+				SELECT DISTINCT ic.public_id::text
+				FROM orders o
+				JOIN id_cards ic ON ic.id=o.card_id AND ic.shop_id=o.shop_id
+				WHERE o.shop_id=$1 AND o.room_id IS NOT NULL AND o.room_id<>$2
+				  AND o.deleted_at IS NULL
+				  AND o.status IN ('draft','open','pending_payment')
+				  AND ic.public_id=ANY($3)`, shopID, roomID, cardPublicIDs)
+			if err != nil {
+				return out, err
+			}
+			crossRoom := make(map[string]bool, len(cardPublicIDs))
+			for rows.Next() {
+				var pub string
+				if err := rows.Scan(&pub); err != nil {
+					rows.Close()
+					return out, err
+				}
+				crossRoom[pub] = true
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return out, err
+			}
+			rows.Close()
+			for i := range out {
+				if out[i].Card != nil && crossRoom[out[i].Card.PublicID] {
+					out[i].CardCrossRoom = true
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // OrderDerived computes paid - refunded from succeeded rows only, and filters
@@ -416,12 +604,13 @@ func (s *Store) AddOrderLine(ctx context.Context, tx pgx.Tx, shopID, operatorID 
 	}
 	var itemID int64
 	var name, price, itemType string
+	var duration sql.NullInt64
 	err = tx.QueryRow(ctx, `
-		SELECT c.id, c.name, c.type, COALESCE(o.price, c.base_price)::text
+		SELECT c.id, c.name, c.type, COALESCE(o.price, c.base_price)::text, c.duration_minutes
 		FROM catalog_items c
 		LEFT JOIN shop_catalog_overrides o
 		  ON o.catalog_item_id=c.id AND o.shop_id=$1 AND o.available
-		WHERE c.public_id=$2::uuid`, shopID, itemPub).Scan(&itemID, &name, &itemType, &price)
+		WHERE c.public_id=$2::uuid`, shopID, itemPub).Scan(&itemID, &name, &itemType, &price, &duration)
 	if err != nil {
 		return v, err
 	}
@@ -463,22 +652,36 @@ func (s *Store) AddOrderLine(ctx context.Context, tx pgx.Tx, shopID, operatorID 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO order_lines (shop_id,order_id,line_no,catalog_item_id,item_name_snapshot,
-		                         quantity,unit_price,amount,staff_id,staff_name_snapshot)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		shopID, v.ID, next, itemID, name, qty.String(), unitPrice.String(), amount.String(), staffID, staffName); err != nil {
+		                         quantity,unit_price,amount,staff_id,staff_name_snapshot,duration_minutes)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		shopID, v.ID, next, itemID, name, qty.String(), unitPrice.String(), amount.String(), staffID, staffName, duration); err != nil {
 		return v, err
 	}
 	return s.OrderByPublic(ctx, tx, shopID, orderPub)
 }
 
-// RemoveOrderLine deletes a draft/open line and renumbers the rest densely.
+// RemoveOrderLine deletes an unsettled line and renumbers the rest densely.
+// ADR-0032: a line whose service is in progress cannot be removed — the
+// executor is still attached to it, so the session has to end first. A
+// pending_payment order keeps its frozen total consistent by subtracting the
+// removed line's amount in the same transaction.
 func (s *Store) RemoveOrderLine(ctx context.Context, tx pgx.Tx, shopID, operatorID int64, orderPub string, lineNo int) (Order, error) {
 	v, err := s.OrderByPublic(ctx, tx, shopID, orderPub)
 	if err != nil {
 		return v, err
 	}
-	if v.Status != domorder.StatusOpen && v.Status != domorder.StatusDraft {
+	switch v.Status {
+	case domorder.StatusDraft, domorder.StatusOpen:
+	case domorder.StatusPendingPayment:
+	default:
 		return v, errInvalidState
+	}
+	inService, itemName, amount, err := s.lineInService(ctx, tx, shopID, v.ID, lineNo)
+	if err != nil {
+		return v, err
+	}
+	if inService {
+		return v, errServiceActive
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM order_lines WHERE shop_id=$1 AND order_id=$2 AND line_no=$3`, shopID, v.ID, lineNo)
 	if err != nil {
@@ -492,7 +695,36 @@ func (s *Store) RemoveOrderLine(ctx context.Context, tx pgx.Tx, shopID, operator
 		WHERE shop_id=$1 AND order_id=$2 AND line_no>$3`, shopID, v.ID, lineNo); err != nil {
 		return v, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE orders SET version=version+1, updated_at=now() WHERE shop_id=$1 AND id=$2`, shopID, v.ID); err != nil {
+	// A frozen total must shrink with the removed line, never go negative.
+	settledTotal := ""
+	if v.Status == domorder.StatusPendingPayment {
+		total, err := money.FromString(v.TotalAmount)
+		if err != nil {
+			return v, err
+		}
+		lineAmt, err := money.FromString(amount)
+		if err != nil {
+			return v, err
+		}
+		next := total.Sub(lineAmt)
+		if next.IsNegative() {
+			return v, errUnprocessable
+		}
+		settledTotal = next.String()
+		if _, err := tx.Exec(ctx, `
+			UPDATE orders SET total_amount=$3, version=version+1, updated_at=now()
+			WHERE shop_id=$1 AND id=$2`, shopID, v.ID, settledTotal); err != nil {
+			return v, err
+		}
+	} else if _, err := tx.Exec(ctx, `
+		UPDATE orders SET version=version+1, updated_at=now() WHERE shop_id=$1 AND id=$2`,
+		shopID, v.ID); err != nil {
+		return v, err
+	}
+	if err := appendOrderAudit(ctx, tx, shopID, operatorID, "order_line_removed", v.PublicID, map[string]any{
+		"line_no": lineNo, "item_name": itemName,
+		"amount": amount, "total_after": settledTotal,
+	}); err != nil {
 		return v, err
 	}
 	return s.OrderByPublic(ctx, tx, shopID, orderPub)

@@ -212,6 +212,7 @@
 | queue | `PUT /api/v1/shops/{shopId}/queues/{queueId}/staff/order` | 队列内全量重排：`{staff_ids, version}`，成功回传新队列详情，409 版本冲突 |
 | room（[ADR-0011](../decisions/0011-rooms-and-floors.md)） | `GET / POST /api/v1/shops/{shopId}/rooms` | 房间列表（按 `floor, code` 升序）/ 新建：`{floor, code, name}` |
 | room | `GET / PATCH / DELETE /api/v1/shops/{shopId}/rooms/{roomId}` | 房间详情 / 修改（`{floor?, code?, name?, status?, version}`，409 版本冲突）/ 删除；被订单引用时删除返回 `409 ROOM_IN_USE`（ADR-0022） |
+| room（[ADR-0031](../decisions/0031-room-order-detail-endpoint.md)） | `GET /api/v1/shops/{shopId}/rooms/{roomId}/orders` | 房间未结订单明细：`order.read`；返回该房间 `draft/open/pending_payment` 单（含 `lines`），按 `created_at DESC, id DESC`；每单含 `card_cross_room`（`omitempty`，Boolean：该单手牌是否被本店其他房间未结单占用）、前端据此把手牌分组并隔离跨房手牌；空房间返回 `[]`；一次性批量取明细无 N+1 |
 | scheduling（[ADR-0012](../decisions/0012-scheduling-engine.md)） | `GET /api/v1/shops/{shopId}/scheduling/board` | 调度看板：队列 + 成员位次 + 执行者状态 |
 | scheduling | `GET / POST /api/v1/shops/{shopId}/scheduling/rules` | 判定链读取 / 发布新版本 |
 | scheduling | `GET / PUT /api/v1/shops/{shopId}/scheduling/policies` | 联动策略读取 / 发布 |
@@ -226,9 +227,10 @@
 | order | `POST /api/v1/shops/{shopId}/orders/price` | 实时试价（只读、不落库、无需 `Idempotency-Key`，ADR-0019；权限 `order.read`，店员可用）：请求全量 `lines[{catalog_item_id,quantity}]` + 可选 `adjustments[{type,amount,source_id?,title,description?}]`（`type` 五值见 ADR-0020，券必带 `source_id`），返回逐行快照价与折让分摊、`subtotal` / `discount_amount` / `total_amount`；服务端按 `COALESCE(本店覆盖价, 目录基础价)` 取价，与 `submit` 共用同一 `Quote` 纯函数实现所见即所得；折让 > 小计 → `422`，目录项不存在 / 数量非法 / 已下架 → `400`。详见第 10 节 |
 | order | `GET /api/v1/shops/{shopId}/orders` | 单据列表（keyset 分页） |
 | order | `GET /api/v1/shops/{shopId}/orders/{id}` | 单据详情（含明细）；金额响应含不可变 `total_amount` / `discount_amount` 与**派生** `paid_amount` / `refunded_amount` / `refundable_amount`（从 `payments` / `refunds` 的 succeeded 行聚合，不落库；已退显式过滤 `kind='sale'`，不含充值退款，ADR-0014/0016）；上下文含 `card`（当前有效绑定，已释放为 null）/ `card_binding_history`（最近一次卡 + 释放原因）/ `room: {public_id, floor, code, name} | null` / `companion_group: {public_id, status} | null`（当前活跃成员关系所属组，单值——`uq_cgm_active_order` 保证一单至多一个活跃成员关系；组状态含 `open` / `closed` / `cancelled`，由前端判断可操作性；只读派生，不落 `orders` 列，拆出后为 null，ADR-0022 §5） |
-| order | `POST / DELETE /api/v1/shops/{shopId}/orders/{id}/lines` | 加项 / 删项 |
+| order | `POST / DELETE /api/v1/shops/{shopId}/orders/{id}/lines` | 加项 / 删项；`DELETE` 允许 `draft` / `open` / `pending_payment`（后者同事务扣减 `total_amount`，不得为负），且**服务进行中的行拒绝删除**（`409 ORDER_LINE_SERVICE_ACTIVE`，ADR-0032）；删除写 `order_line_removed` 审计并按 `line_no` 密集重排 |
 | staff（[ADR-0023](../decisions/0023-service-item-qualifications-and-line-staff.md)） | `GET / PUT /api/v1/shops/{shopId}/staff/{staffId}/service-items` | 查询 / 全量替换服务项资质：`{catalog_item_ids[], version}`；仅 `type='service'` 目录项，读 `queue.read`、写 `queue.write`；`GET /staff` 与 `/staff/{id}` 增量返回 `service_item_ids[]` |
-| order（[ADR-0023](../decisions/0023-service-item-qualifications-and-line-staff.md)） | `PUT /api/v1/shops/{shopId}/orders/{id}/lines/{lineNo}/staff` | 改派 / 清空明细执行服务员：`{staff_public_id: string \| null}`；仅 `draft` / `open`，服务行改派校验资质与任职状态，商品行拒绝；`POST /orders/{id}/lines` 请求体同步支持可选 `staff_public_id`；订单详情 `lines[]` 增量返回 `staff_public_id` / `staff_name_snapshot` |
+| order（[ADR-0023](../decisions/0023-service-item-qualifications-and-line-staff.md)，增补见 [ADR-0032](../decisions/0032-order-line-service-sessions.md)） | `PUT /api/v1/shops/{shopId}/orders/{id}/lines/{lineNo}/staff` | 改派 / 清空明细执行服务员：`{staff_public_id: string \| null}`；仅 `draft` / `open`，服务行改派校验资质与任职状态，商品行拒绝；服务进行中拒绝改派（`409 ORDER_LINE_SERVICE_ACTIVE`），清空时姓名快照一并清空；`POST /orders/{id}/lines` 请求体同步支持可选 `staff_public_id`；订单详情 `lines[]` 增量返回 `staff_public_id` / `staff_name_snapshot` |
+| order（[ADR-0032](../decisions/0032-order-line-service-sessions.md)） | `POST /api/v1/shops/{shopId}/orders/{id}/lines/{lineNo}/service/{start\|end\|extend}` | 明细服务会话：`start` 开始服务 / `end` 结束服务 / `extend` 加时（追加一次服务）；请求体 `{}`；`order.write`；仅 `draft`/`open`/`pending_payment` 且仅服务行（`422 ORDER_LINE_NOT_SERVICE`）；`start` 要求该行已有执行服务员（`422 ORDER_LINE_STAFF_REQUIRED`）并与 `staff.executor_state='executing'` 联动（忙/停用 → `409 EXECUTOR_BUSY` / `STAFF_INACTIVE`），`end` 仅在该执行者仍为 `executing` 时恢复 `available`；`extend` 金额 +快照单价、`extra_count`/`extra_minutes` 递增，`pending_payment` 单同事务同步 `total_amount`；重复动作 → `409 ORDER_LINE_SERVICE_STARTED` / `ORDER_LINE_SERVICE_NOT_ACTIVE`，缺快照时长 → `422 ORDER_LINE_NO_DURATION`，已结单 → `409 ORDER_SETTLED`；响应订单详情（含 `lines[]` 的 `duration_minutes` / `service_started_at` / `service_ended_at` / `extra_count` / `extra_minutes`）；不写 `scheduling_events` |
 | order | `POST /api/v1/shops/{shopId}/orders/{id}/submit` | 提交结账 → `pending_payment`；**前置校验：必须已绑定一张有效 ID 卡**（本店 / `active` / 未释放）与一个本店有效房间，否则 `422 ORDER_CARD_REQUIRED` / `ORDER_ROOM_REQUIRED`（ADR-0022，修订 ADR-0017「不校验开单必须持卡」与 ADR-0011「房间不与单据绑定」边界） |
 | order | `POST /api/v1/shops/{shopId}/orders/{id}/payments` | 组合支付 → `paid`；**结清时同事务自动释放卡**：订单卡绑定置 `card_released_at/reason=settled`，该卡当前持有流水置 `released_at/release_reason='order_settled'`，并写审计 / outbox；部分支付未结清不释放（ADR-0022） |
 | order | `POST /api/v1/shops/{shopId}/orders/{id}/refunds` | 销售退款（生成 `kind='sale'` 退款单）；请求体 `{amount, reason, refund_entries:[{method, amount}]}` 必须显式携带渠道明细（ADR-0014），`Σ refund_entries = amount`、单渠道累计退款 ≤ 该渠道原支付额，超限返回 `409`（由前端 / 客户协商，系统不自动分摊）；只退实际支付部分、不含券优惠；**禁止跨店退款**；退款单记**退款动作发生时**的 `shift_id` / `operator_id`，不继承原单（ADR-0013/0016） |
@@ -401,6 +403,21 @@
 
 - 非法性别、非法手机号字符或数字位数越界均返回 `400 INVALID_ARGUMENT`（`ErrBadGender` / `ErrBadPhone`），DB CHECK 只作最后防线。
 - 两个字段不新增端点、不新增错误码、不影响 `public_id` 与订单快照；权限、幂等键与乐观锁沿用既有写端点契约。
+
+## 12. ADR-0033 增补：门店收款方式字典
+
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/shops/{shopId}/payment-methods` | `shop.read` | 列出本店全部收款方式（含 `status='disabled'`），按 `sort_order, code` 排序；含 `builtin` 标记 |
+| POST | `/shops/{shopId}/payment-methods` | `shop.write` | `{code,name,sort_order?}`；`code` 店内唯一；与内置保留字冲突返回 `PAYMENT_METHOD_CONFLICT` |
+| PATCH | `/shops/{shopId}/payment-methods/{methodId}` | `shop.write` | `{name?,sort_order?,status?,version}`；请求体不含 `code`（内置项 code 不可改）；`version` 乐观锁 |
+| DELETE | `/shops/{shopId}/payment-methods/{methodId}` | `shop.write` | 仅自定义项；内置项或被 `payment_entries` / `refund_entries` 引用返回 `PAYMENT_METHOD_CONFLICT` |
+
+收款投影增量：`payment_method` 返回 `{public_id, code, name, sort_order, status, builtin, version}`。
+
+`POST /orders/{id}/payments` 请求体不变（`{entries:[{method,amount}]}`），但 `method` 必须是本店 `status='active'` 字典项的 `code`；否则 `PAYMENT_METHOD_NOT_FOUND`（400）。`balance` 仍要求订单带会员且余额充足；`Σ entries.amount = total_amount` 约束不变（抹零已在提交时冻结应付）。`refund_entries.method` 同样放宽为文本快照，退款校验沿用原单渠道集合。
+
+新增错误码：`PAYMENT_METHOD_NOT_FOUND`（400，方式不存在或已停用）、`PAYMENT_METHOD_CONFLICT`（409，code 重复 / 内置不可删改 / 已被引用）。写端点带 `Idempotency-Key`，管理字典沿用 `shop.write`、不新增权限点；抹零走既有 `SubmitOrder` 的 `adjustments[]`，不新增端点。
 
 ---
 

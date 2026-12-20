@@ -19,17 +19,31 @@ type Room struct {
 	Code      string    `json:"code"`
 	Name      string    `json:"name"`
 	Status    string    `json:"status"`
+	RoomType  string    `json:"room_type"`
+	RoomState string    `json:"room_state"`
+	Pinned    bool      `json:"pinned"`
+	Occupied  bool      `json:"occupied"`
 	Version   int       `json:"version"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	ID        int64     `json:"-"`
 }
 
-const roomCols = "public_id::text, floor, code, name, status, version, created_at, updated_at, id"
+// roomCols projects occupied at read time from unresolved orders (ADR-0029),
+// never stored on rooms. The correlated EXISTS short-circuits on one-room-many-
+// orders and uses idx_orders_shop_room; unsettled statuses follow ADR-0028.
+const roomCols = `r.public_id::text, r.floor, r.code, r.name, r.status,
+	r.room_type, r.room_state, r.pinned,
+	EXISTS (SELECT 1 FROM orders o
+		WHERE o.shop_id = r.shop_id AND o.room_id = r.id
+		  AND o.status IN ('draft','open','pending_payment')) AS occupied,
+	r.version, r.created_at, r.updated_at, r.id`
 
 func scanRoom(row pgx.Row) (Room, error) {
 	var v Room
-	err := row.Scan(&v.PublicID, &v.Floor, &v.Code, &v.Name, &v.Status, &v.Version, &v.CreatedAt, &v.UpdatedAt, &v.ID)
+	err := row.Scan(&v.PublicID, &v.Floor, &v.Code, &v.Name, &v.Status,
+		&v.RoomType, &v.RoomState, &v.Pinned, &v.Occupied,
+		&v.Version, &v.CreatedAt, &v.UpdatedAt, &v.ID)
 	v.CreatedAt, v.UpdatedAt = utc(v.CreatedAt), utc(v.UpdatedAt)
 	return v, err
 }
@@ -38,9 +52,9 @@ func (s *Store) ListRooms(ctx context.Context, q DBTX, shopID int64) ([]Room, er
 	if q == nil {
 		q = s.Pool
 	}
-	b := squirrel.Select(roomCols).From("rooms").
-		Where(squirrel.Eq{"shop_id": shopID}).
-		OrderBy("floor DESC", "code ASC").PlaceholderFormat(squirrel.Dollar)
+	b := squirrel.Select(roomCols).From("rooms r").
+		Where(squirrel.Eq{"r.shop_id": shopID}).
+		OrderBy("r.floor DESC", "r.code ASC").PlaceholderFormat(squirrel.Dollar)
 	sql, args, err := b.ToSql()
 	if err != nil {
 		return nil, err
@@ -66,36 +80,39 @@ func (s *Store) RoomByPublicID(ctx context.Context, q DBTX, shopID int64, public
 		q = s.Pool
 	}
 	return scanRoom(q.QueryRow(ctx,
-		`SELECT `+roomCols+` FROM rooms WHERE shop_id=$1 AND public_id::text=$2`, shopID, publicID))
+		`SELECT `+roomCols+` FROM rooms r WHERE r.shop_id=$1 AND r.public_id::text=$2`, shopID, publicID))
 }
 
-func (s *Store) CreateRoom(ctx context.Context, tx pgx.Tx, shopID int64, floor int, code, name string) (Room, error) {
+func (s *Store) CreateRoom(ctx context.Context, tx pgx.Tx, shopID int64, floor int, code, name string, roomType string) (Room, error) {
 	var id int64
 	if err := tx.QueryRow(ctx,
-		`INSERT INTO rooms (shop_id,floor,code,name) VALUES ($1,$2,$3,$4) RETURNING id`,
-		shopID, floor, code, name).Scan(&id); err != nil {
+		`INSERT INTO rooms (shop_id,floor,code,name,room_type) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+		shopID, floor, code, name, roomType).Scan(&id); err != nil {
 		return Room{}, err
 	}
-	return scanRoom(tx.QueryRow(ctx, `SELECT `+roomCols+` FROM rooms WHERE id=$1`, id))
+	return scanRoom(tx.QueryRow(ctx, `SELECT `+roomCols+` FROM rooms r WHERE r.id=$1`, id))
 }
 
 func (s *Store) UpdateRoom(
 	ctx context.Context,
 	tx pgx.Tx,
 	shopID, id int64,
-	floor int, code, name, status string,
+	floor int, code, name, status, roomType, roomState string,
+	pinned bool,
 	version int,
 ) (Room, error) {
 	tag, err := tx.Exec(ctx, `
-		UPDATE rooms SET floor=$3, code=$4, name=$5, status=$6, version=version+1, updated_at=now()
-		WHERE id=$1 AND shop_id=$2 AND version=$7`, id, shopID, floor, code, name, status, version)
+		UPDATE rooms SET floor=$3, code=$4, name=$5, status=$6, room_type=$7, room_state=$8, pinned=$9,
+			version=version+1, updated_at=now()
+		WHERE id=$1 AND shop_id=$2 AND version=$10`,
+		id, shopID, floor, code, name, status, roomType, roomState, pinned, version)
 	if err != nil {
 		return Room{}, err
 	}
 	if tag.RowsAffected() == 0 {
 		return Room{}, pgx.ErrNoRows
 	}
-	return scanRoom(tx.QueryRow(ctx, `SELECT `+roomCols+` FROM rooms WHERE id=$1`, id))
+	return scanRoom(tx.QueryRow(ctx, `SELECT `+roomCols+` FROM rooms r WHERE r.id=$1`, id))
 }
 
 func (s *Store) DeleteRoom(ctx context.Context, tx pgx.Tx, shopID, id int64) error {

@@ -96,10 +96,11 @@ func (s *Store) PayOrder(ctx context.Context, tx pgx.Tx, shopID, operatorID int6
 	var status, totalText string
 	var version int
 	var memberID sql.NullInt64
+	var roomID sql.NullInt64
 	if err := tx.QueryRow(ctx, `
-		SELECT status, total_amount::text, version, member_id FROM orders
+		SELECT status, total_amount::text, version, member_id, room_id FROM orders
 		WHERE shop_id=$1 AND id=$2 FOR UPDATE`, shopID, order.ID).
-		Scan(&status, &totalText, &version, &memberID); err != nil {
+		Scan(&status, &totalText, &version, &memberID, &roomID); err != nil {
 		return out, order, err
 	}
 	// b. State machine.
@@ -111,9 +112,19 @@ func (s *Store) PayOrder(ctx context.Context, tx pgx.Tx, shopID, operatorID int6
 	if err != nil {
 		return out, order, err
 	}
+	// ADR-0033: every entry.method must be a code in this shop's active
+	// payment-method dictionary. Snapshots on historical rows are untouched;
+	// disabled codes cannot be used for a new payment but stay readable.
+	activeCodes, err := s.ActivePayMethodCodes(ctx, tx, shopID)
+	if err != nil {
+		return out, order, err
+	}
 	sum := money.Zero()
 	balanceAmount := money.Zero()
 	for _, e := range entries {
+		if !activeCodes[e.Method] {
+			return out, order, apierrors.PaymentMethodNotFound
+		}
 		m, err := money.FromString(e.Amount)
 		if err != nil || !m.IsPositive() {
 			return out, order, apierrors.InvalidArgument
@@ -184,6 +195,15 @@ func (s *Store) PayOrder(ctx context.Context, tx pgx.Tx, shopID, operatorID int6
 	// staff holding in the same transaction. No-op when no card was bound.
 	if err := releaseOrderCard(ctx, tx, shopID, operatorID, order.ID, order.PublicID, "settled"); err != nil {
 		return out, order, err
+	}
+	// ADR-0030: after the last unresolved order on a room is settled, mark the
+	// room for cleaning in the SAME transaction. No-op when the order has no
+	// room, or other unresolved orders still occupy it (one-room-many-orders,
+	// ADR-0022). Never touches money or the paid_amount (ADR-0013/0014).
+	if roomID.Valid {
+		if err := markRoomCleaningIfIdle(ctx, tx, shopID, roomID.Int64, operatorID, order.PublicID); err != nil {
+			return out, order, err
+		}
 	}
 
 	if err := appendOrderAudit(ctx, tx, shopID, operatorID, "order_paid", order.PublicID, nil); err != nil {

@@ -219,6 +219,42 @@ func (h *Handler) RemoveOrderLine(c *gin.Context) {
 	})
 }
 
+// OrderLineServiceAction handles start / end / extend of one line's service
+// session (ADR-0032). All three share the same shape: path line number, empty
+// body, order detail out, idempotent write in between.
+func (h *Handler) OrderLineServiceAction(action string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !hasPerm(Current(c), "order.write") {
+			fail(c, apierrors.PermissionDenied)
+			return
+		}
+		lineNo, err := strconv.Atoi(c.Param("lineNo"))
+		if err != nil || lineNo < 1 {
+			badRequest(c, errors.New("lineNo must be a positive integer"))
+			return
+		}
+		p := Current(c)
+		h.runWrite(c, func(tx pgx.Tx) (int, any, error) {
+			ctx := c.Request.Context()
+			var v postgres.Order
+			switch action {
+			case "start":
+				v, err = h.Store.StartOrderLineService(ctx, tx, p.ShopID, p.UserID, c.Param("id"), lineNo)
+			case "end":
+				v, err = h.Store.EndOrderLineService(ctx, tx, p.ShopID, p.UserID, c.Param("id"), lineNo)
+			case "extend":
+				v, err = h.Store.ExtendOrderLineService(ctx, tx, p.ShopID, p.UserID, c.Param("id"), lineNo)
+			default:
+				return 0, nil, apierrors.InvalidArgument
+			}
+			if err != nil {
+				return 0, nil, pgErr(err)
+			}
+			return 200, h.envelope(c, v, nil), nil
+		})
+	}
+}
+
 func (h *Handler) SubmitOrder(c *gin.Context) {
 	if !hasPerm(Current(c), "order.write") {
 		fail(c, apierrors.PermissionDenied)

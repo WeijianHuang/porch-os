@@ -323,3 +323,62 @@ func mapOrderContextErr(err error) error {
 }
 
 func nowUTC() time.Time { return time.Now().UTC() }
+
+// roomOccupied is the single source of truth for "unresolved orders on a room"
+// (ADR-0028 unsettled statuses). q may be a tx for read-write consistency. The
+// query reuses idx_orders_shop_room and shares the exact unsettled predicate
+// with the roomCols projection so the write guard and the read-time occupied
+// flag can never disagree.
+func roomOccupied(ctx context.Context, q DBTX, shopID, roomID int64) (bool, error) {
+	var occupied bool
+	err := q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM orders
+			WHERE shop_id=$1 AND room_id=$2
+			  AND status IN ('draft','open','pending_payment'))`,
+		shopID, roomID).Scan(&occupied)
+	return occupied, err
+}
+
+// RoomOccupied reports whether a room currently has at least one unresolved
+// order. Nil q falls back to the pool for read-only callers; pass a tx from the
+// PATCH handler to avoid a read-write race (ADR-0030 §2).
+func (s *Store) RoomOccupied(ctx context.Context, q DBTX, shopID, roomID int64) (bool, error) {
+	if q == nil {
+		q = s.Pool
+	}
+	return roomOccupied(ctx, q, shopID, roomID)
+}
+
+// markRoomCleaningIfIdle sets a room to cleaning when it has no unresolved
+// orders left, called inside PayOrder's transaction after the order has moved
+// to paid (ADR-0030 §1). Marking is idempotent: a room already cleaning, an
+// inactive room, or a room whose public_id vanished all produce a no-op. The
+// version bump shares the optimistic-lock field with manual PATCH so a stale
+// client update cannot overwrite the settlement-driven state.
+func markRoomCleaningIfIdle(ctx context.Context, tx pgx.Tx, shopID, roomID int64, operatorID int64, orderPub string) error {
+	busy, err := roomOccupied(ctx, tx, shopID, roomID)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return nil
+	}
+	var roomPub string
+	err = tx.QueryRow(ctx, `
+		UPDATE rooms SET room_state='cleaning', version=version+1, updated_at=now()
+		WHERE shop_id=$1 AND id=$2 AND status='active' AND room_state <> 'cleaning'
+		RETURNING public_id::text`, shopID, roomID).Scan(&roomPub)
+	if err == pgx.ErrNoRows {
+		return nil // already cleaning / inactive / deleted: idempotent no-op
+	}
+	if err != nil {
+		return err
+	}
+	if err := appendOrderAudit(ctx, tx, shopID, operatorID, "room_state_changed", orderPub,
+		map[string]any{"room_id": roomPub, "room_state": "cleaning", "source": "settlement"}); err != nil {
+		return err
+	}
+	return appendOutbox(ctx, tx, shopID, "room", roomPub, "room.state_changed",
+		map[string]any{"room_state": "cleaning", "source": "settlement", "order_id": orderPub})
+}

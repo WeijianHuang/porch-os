@@ -100,6 +100,15 @@ func (s *Store) CreateShop(ctx context.Context, tx pgx.Tx, code, name string, us
 	if _, err := tx.Exec(ctx, `INSERT INTO user_shops (user_id,shop_id) VALUES ($1,$2)`, userID, id); err != nil {
 		return Shop{}, err
 	}
+	// ADR-0033: seed the three built-in payment channels for every new shop,
+	// mirroring migration 00019's backfill for shops that already existed.
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO payment_methods (shop_id, code, name, sort_order, builtin)
+		SELECT $1, v.code, v.name, v.sort_order, true
+		FROM (VALUES ('cash','现金',10),('card','刷卡',20),('balance','会员余额',30))
+		     AS v(code,name,sort_order)`, id); err != nil {
+		return Shop{}, err
+	}
 	return scanShop(tx.QueryRow(ctx, `SELECT `+shopCols+` FROM shops sh WHERE sh.id=$1`, id))
 }
 

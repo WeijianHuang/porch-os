@@ -18,7 +18,7 @@
 | R4 明细表 | 卡号 / 项目·产品 / 人员 / 计时方式 / 价格 / 数量 / 小计 / 业绩归属 / 券抵扣 / 开始时刻 / 状态 / 行操作 | 一行 = 一个 `order_line` 加若干展示列；行操作为「结束计时 / 删除 / 加时 / 加商品」 |
 | R5 金额区 | 订单原价、实付金额、凭证选择、券优惠、抹零优惠、折扣选择 | 原价 / 应付 / 让利分解，对应 ADR-0014 的金额模型 |
 | R6 抹零与备注 | 抹零金额输入、备注输入、保存备注 | 一笔 `rounding` 让利 + 订单级备注文本 |
-| R7 收款区 | 8 个收款方式按钮、收款明细（渠道 + 金额输入） | 组合支付入口，对应 `payment_entries`（ADR-0014） |
+| R7 收款区 | 门店配置的收款方式（渠道 + 金额输入，可多项） | 组合支付入口，对应 `payment_entries` 与门店字典 `payment_methods`（ADR-0014 / 0033） |
 | R8 底部动作 | 关闭、收款 | 取消 / 提交支付 |
 
 **原型中两处值得记录的数据质量信号**（仅作分析，不迁移）：
@@ -45,7 +45,7 @@
 | 优惠券抵扣 | 券让利 `adjustment(type=coupon)` | `order_price_adjustments`（ADR-0020） |
 | 抹零 | 抹零让利 `adjustment(type=rounding)` | 同上 |
 | 纪念卡 | 会员卡 / 储值卡 | `balance` 支付渠道（见 §5） |
-| 收款方式 | 支付渠道 `payment_entries.method` | 仅 `cash` / `balance` / `card`（ADR-0014） |
+| 收款方式 | 支付渠道 `payment_entries.method` | 门店字典 `payment_methods`（内置 cash/card/balance + 自定义，ADR-0033） |
 
 ## 3. 与冻结契约的映射结论
 
@@ -81,7 +81,7 @@
 | 计时方式 / 开始时刻 / 剩余分钟 | `catalog_items.duration_minutes` 只是目录标称时长；剩余分钟恒 `null` | UI 展示标称时长与「—」，不落计时实例（§8 P4） |
 | 业绩归属人 | 无字段、无端点 | 本期不采集（§8 P5） |
 | 订单备注 | `orders` 无 `note` 字段 | 本期保留前端草稿备注但不落库；持久化见 §8 P6 |
-| 8 种收款方式 | 后端只有 3 个渠道 | 按 §5 收敛；第三方渠道本期不接（NQ-15） |
+| 8 种收款方式 | 门店自定义字典 | 内置 3 渠道 + 门店自定义方式（ADR-0033，纯记账标签）；第三方不接（NQ-15） |
 | 更换房间 | 房间实体存在，`orders` 无 `room_id` | **ADR-0022 已接受**：`POST /orders/{id}/room` 写库；开单时也可带 `room_public_id`（§8 P1） |
 | 服务人员绑定服务项 / 明细执行人 | `staff` 无资质关系、`order_lines` 无 `staff_id` | **ADR-0023 已接受**：`staff_service_items` 资质表 + `order_lines.staff_id` / `staff_name_snapshot`；服务行提交前必填，商品行不绑定（§8 P3） |
 
@@ -160,21 +160,27 @@
 
 > 单币种 CNY，UI 金额用 `formatCNY` 定点渲染，不出现浮点运算；时间统一 UTC+8 展示。
 
-### 4.5 收款渠道收敛（R7，重点）
+### 4.5 收款渠道（R7，ADR-0033 修订）
 
-原型列出 8 个渠道，契约只有 `payment_entries.method ∈ {cash, balance, card}`。映射与处置：
+收款方式不再硬编码，改为**门店字典 `payment_methods`** 配置（迁移 `00019`）：每店 seed 内置 `cash`（现金）/ `card`（银行卡）/ `balance`（会员储值，`builtin` 不可删改），门店可新增自定义方式（如挂账、内部结算）用于按渠道对账。字典只表达「展示名 / 排序 / 启用状态」，**不绑定任何第三方账户、不触发外部 SDK / 回调**（ADR-0007 R1，NQ-15 仍不接第三方）。`payment_entries.method` 存字典 `code` 的文本快照，历史行不受字典变更影响。
 
 | 原型渠道 | 契约映射 | 本期 |
 |---|---|---|
-| 现金 | `cash` | 支持 |
-| 会员卡 / 纪念卡（储值） | `balance` | 支持（走 `member_balances` 条件扣减） |
-| 银行卡 | `card` | 支持 |
-| 第三方支付（列表中的多个外部渠道名） | 无对应枚举 | **不接**：属 NQ-15 外部集成，R1 不排期、不预留端点；`method` CHECK 不扩展 |
-| 券 | 不是支付渠道 | 只作 `order_price_adjustments` 让利（ADR-0016） |
+| 现金 | 内置 `cash` | 支持 |
+| 会员卡 / 纪念卡（储值） | 内置 `balance` | 支持（走 `member_balances` 条件扣减） |
+| 银行卡 | 内置 `card` | 支持 |
+| 门店自定义（挂账 / 内部结算等） | 自定义 `code` | 支持：仅记账标签，不接第三方、不涉及真实资金到账的自动确认 |
+| 第三方支付（外部渠道名） | 无 | **不接**：R1 不排期，不预留端点；如需记录请由门店自建为自定义方式（纯标签） |
+| 券 / 抹零 | 不是支付渠道 | 只作 `order_price_adjustments` 让利（ADR-0016/0020） |
 
-- 组合收款：`entries[]` 各项 `{method, amount}`，`Σ entries.amount` 必须等于应付金额；系统只校验，不自动分摊（ADR-0014）。
-- 因第三方渠道不接，工作台对这几个按钮应置灰 / 隐藏并提示「暂未开通」，不得发送非法 `method` 导致 400。
-- 「收款明细」区按 `entries[]` 逐行渲染金额输入，`balance` 渠道需先选出会员并校验余额，余额不足整笔拒绝。
+- 收款区按 `GET /payment-methods` 的**启用项**逐行渲染「方式 + 金额」输入；停用方式不出现在收款区，历史单仍按快照文本展示。
+- 组合收款：`entries[]` 各项 `{method, amount}`，`method` 取字典 `code`，`Σ entries.amount` 必须等于抹零后应付金额；系统只校验，不自动分摊（ADR-0014）。合计不符时禁用「确认收款」。
+- `balance` 行需先选出会员并校验余额，余额不足整笔拒绝。
+- 抹零在**开单提交时**录入（R6），作为 `{type:'rounding', title:'抹零', amount}` 让利冻结 `total_amount`；收款区展示的应付即抹零后金额，抹零不进任何支付渠道。
+
+### 4.5.1 抹零录入（R6）
+
+开单弹窗金额区提供「抹零」输入：`0 ≤ 抹零 ≤ 明细合计`。提交时组装为一条 `rounding` 让利进 `adjustments[]`，`total_amount` 按行合计减抹零计算（服务端为准，客户端仅预估展示）。抹零只在**开单提交前**可改；提交后应付冻结，如需再调整走退款 / 让利流程，不改支付渠道明细。
 
 ### 4.6 状态机与可见操作
 
@@ -273,5 +279,16 @@ id_cards ──1:1（P2）──> orders <──N:1── companion_group_member
 ## 11. ADR-0025 边界
 
 班次模板只影响人员档案与展示，不进入开单价格试算、明细执行人选择与订单状态机。`GET /staff` 新增的 `shift_template` 字段可在选人弹窗显示，但不参与 ADR-0023 资质判定，也不作为任何明细或支付归属来源。
+
+## 12. ADR-0032 增补：明细的开始服务 / 结束服务 / 加时
+
+§1 R4 原型里的「开始时刻 / 状态 / 结束计时 / 加时」行操作，由 [ADR-0032](../decisions/0032-order-line-service-sessions.md) 接受（迁移 `00018`，schema 18）：
+
+- `order_lines` 增量字段：`duration_minutes`（服务行快照，商品行 `NULL`）、`service_started_at`、`service_ended_at`、`extra_count`、`extra_minutes`。行状态由时间戳派生（未开始 / 进行中 / 已结束），不设状态列。
+- 端点：`POST /orders/{id}/lines/{lineNo}/service/{start|end|extend}`，`order.write`，返回订单详情。`start` 要求该行已有执行服务员并把 `staff.executor_state` 置 `executing`；`end` 仅在该执行者仍为 `executing` 时恢复 `available`；`extend` 金额 +快照单价、`extra_count` / `extra_minutes` 递增，`pending_payment` 单同事务同步 `total_amount`。
+- 删除：进行中的行 `409 ORDER_LINE_SERVICE_ACTIVE` 拒绝；已结束可删并写 `order_line_removed` 审计。
+- 与调度引擎的边界：订单服务会话**不写** `scheduling_events`，`executing` 的第二个来源由审计 `staff_state_changed(source='order_line_service')` 留痕；引擎的 restore / cancel / complete 仍只按自己的 `event_id` 工作。
+- 界面文案属 `porch-console`，本册与端点保持通用术语。
+- 增补（2026-12-10，明细就地改派）：开单页明细表对既有服务行提供「执行服务员」下拉（ADR-0023 `PUT .../lines/{lineNo}/staff`），按该行目录项过滤有资质人员。仅 `draft` / `open` 且未上钟或已下钟可改；进行中只读并提示先结束服务；商品行与只读权限不显示下拉。清空改派同时清掉 `staff_name_snapshot`，不写服务会话、不触碰执行者调度状态。
 
 返回 [00 总览](00-overview.md) 查看完整分册地图与已关闭的 OQ / NQ 清单。

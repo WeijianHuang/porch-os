@@ -89,7 +89,7 @@ CREATE INDEX idx_order_lines_shop_staff ON order_lines (shop_id, staff_id)
 | GET | `/api/v1/shops/{shopId}/staff/{staffId}/service-items` | `queue.read` | 该服务员已获资质的服务目录项 `public_id` 列表（按目录名排序） |
 | PUT | `/api/v1/shops/{shopId}/staff/{staffId}/service-items` | `queue.write` | `{catalog_item_ids: string[], version}`：**全量替换**资质集合，原子完成；版本取 `staff.version`，冲突 `409 VERSION_CONFLICT`；重复键去重，非服务项 / 不存在项 `400 INVALID_ARGUMENT` |
 | POST | `/api/v1/shops/{shopId}/orders/{id}/lines` | `order.write` | 请求体增量可选 `staff_public_id`；服务项可带、商品项带则 `400 INVALID_ARGUMENT`；带上时校验资质与任职状态 |
-| PUT | `/api/v1/shops/{shopId}/orders/{id}/lines/{lineNo}/staff` | `order.write` | `{staff_public_id: string \| null}`；仅 `draft` / `open` 可改，`null` 为清空；不改金额、不写让利，递增订单 `version`；服务项改派同样校验资质 |
+| PUT | `/api/v1/shops/{shopId}/orders/{id}/lines/{lineNo}/staff` | `order.write` | `{staff_public_id: string \| null}`；仅 `draft` / `open` 可改，`null` 为清空；不改金额、不写让利，递增订单 `version`；服务项改派同样校验资质；**增补（ADR-0032）：服务进行中的行拒绝改派**（`409 ORDER_LINE_SERVICE_ACTIVE`），清空改派同时清掉 `staff_name_snapshot` |
 | GET | `/api/v1/shops/{shopId}/staff`、`/staff/{staffId}` | `queue.read` | 响应增量 `service_item_ids: string[]`，一次列表即可渲染资质（DA-01 扁平 DTO） |
 | GET | `/api/v1/shops/{shopId}/orders/{id}` | `order.read` | `lines[]` 增量 `staff_public_id: string \| null` 与 `staff_name_snapshot: string \| null` |
 

@@ -47,6 +47,35 @@ func Validate(floor int, code, name string) error {
 // ValidStatus reports whether s is a legal room status.
 func ValidStatus(s string) bool { return s == "active" || s == "inactive" }
 
+// Manual room states (ADR-0029). "occupied"/"in use" is deliberately NOT here:
+// it is a read-time projection from unresolved orders, never stored on rooms.
+const (
+	StateFree        = "free"
+	StateReserved    = "reserved"
+	StateUnassigned  = "unassigned"
+	StateCleaning    = "cleaning"
+	StateMaintenance = "maintenance"
+)
+
+// MaxRoomTypeLen matches ck_rooms_room_type (ADR-0029).
+const MaxRoomTypeLen = 40
+
+// ValidState reports whether s is a legal manual room state. An empty string
+// is treated as the default "free" for robustness; the DB stores 'free'.
+func ValidState(s string) bool {
+	return s == StateFree || s == StateReserved || s == StateUnassigned ||
+		s == StateCleaning || s == StateMaintenance
+}
+
+// ValidateType checks the room type text (blank-only and over-length rejected).
+func ValidateType(roomType string) error {
+	t := strings.TrimSpace(roomType)
+	if len([]rune(t)) > MaxRoomTypeLen || (roomType != "" && t == "") {
+		return ErrBadType
+	}
+	return nil
+}
+
 // FloorLabel formats a floor number for display only (ADR-0011 §4). The label
 // never round-trips to the backend; floor itself stays an integer.
 func FloorLabel(floor int) string {
@@ -112,4 +141,6 @@ const (
 	ErrBadFloor validationError = "floor must be between -5 and 200"
 	ErrBadCode  validationError = "code must not be blank"
 	ErrBadName  validationError = "name must not be blank"
+	ErrBadType  validationError = "room type must be at most 40 characters and not blank-only"
+	ErrBadState validationError = "invalid room state"
 )

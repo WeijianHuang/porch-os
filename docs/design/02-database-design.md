@@ -57,13 +57,14 @@
 | member | `member_visits` | B | 到店记录 | `(shop_id, public_id)` |
 | order | `shifts` | B | 收银班次（`public_id` 供 `/shifts/{id}/close` 对外使用，迁移 `00010`） | `(shop_id, shift_no)` / `public_id`；部分唯一：一店最多一个 `open` |
 | order | `orders` | B | 单据；每张单最多绑一张 ID 卡与一个房间（`card_id` / `room_id`，复合外键锁同店）；卡绑定用 `card_released_at` 标记有效 / 释放，结算 / 取消自动释放（ADR-0022） | **`(shop_id, order_no)` 店内唯一**；部分唯一 `(shop_id, card_id) WHERE card_id IS NOT NULL AND card_released_at IS NULL` |
-| order | `order_lines` | B | 单据明细（价格快照）；服务行带 `staff_id` + `staff_name_snapshot`（ADR-0023），商品行不绑定 | `(shop_id, order_id, line_no)` |
+| order | `order_lines` | B | 单据明细（价格快照）；服务行带 `staff_id` + `staff_name_snapshot`（ADR-0023）与服务会话字段 `duration_minutes` / `service_started_at` / `service_ended_at` / `extra_count` / `extra_minutes`（ADR-0032），商品行不绑定、无时长 | `(shop_id, order_id, line_no)` |
 | queue | `staff_service_items` | B | 服务员 ↔ 服务目录项的资质关系（ADR-0023，仅 `type='service'`；复合外键锁服务员同店） | `(staff_id, catalog_item_id)` / `(shop_id, catalog_item_id)` |
 | order（[ADR-0022](../decisions/0022-order-card-binding-and-companion-groups.md)） | `companion_groups` | B | 同行组：多张各自绑卡的单据组成一组共同结算；`status` = `open`/`closed`/`cancelled`；不存金额 | `(shop_id, id)` / `public_id` |
 | order | `companion_group_members` | B | 同行组成员（`left_at` 留拆出历史；一单同一时刻只属一个 open 组） | 部分唯一 `(shop_id, order_id) WHERE left_at IS NULL` |
 | order | `order_price_adjustments` | B | 整单让利（`type` 区分券 / 活动 / 抹零 / 手工 / 其他；`title` 账单短标题、`description` 详细原因；券以 `source_id` 预留追溯锚点，ADR-0020；已分摊到行）。**专属于 Order 聚合**：`order_id NOT NULL` + 复合外键钉死订单与同店，无其他业务使用者；充值赠送走 `balance_ledger`，非同构让利另立新表，禁止改成多态关联（见 ADR-0020「表的适用边界」） | `(shop_id, order_id, seq)` |
+| order（`shop` 配置，[ADR-0033](../decisions/0033-configurable-payment-methods.md)） | `payment_methods` | B | 门店收款方式字典：启用 / 停用、改名、排序、新增自定义方式；`method` 记账用的渠道标签，不接第三方（ADR-0007 R1）；内置 `cash`/`card`/`balance`（`builtin=true`，不可删 / 不可改 code） | `(shop_id, code)` / `(shop_id, id)` |
 | order | `payments` | B | 收款（`kind` = `sale` / `topup` / `other`；`sale` 挂订单、`topup` 挂会员） | `(shop_id, idempotency_key)`；`sale` 另受 `(shop_id, order_id)` 外键 |
-| order | `payment_entries` | B | 组合支付的一笔（逐实际资金渠道，不含券） | `(shop_id, payment_id, seq)` |
+| order | `payment_entries` | B | 组合支付的一笔（逐实际资金渠道，不含券）；`method` 为 `payment_methods.code` 的文本快照，自由文本（ADR-0033），收款时应用层校验属于本店启用字典 | `(shop_id, payment_id, seq)` |
 | order | `refunds` | B | 退款单（`kind`=sale/topup，`order_id`/`member_id` 二选一；自带退款班次 / 操作人，无 `refunding` 态；禁止跨店） | `(shop_id, refund_no)` |
 | order | `refund_entries` | B | 退款逐渠道明细（请求显式携带，只退实际支付部分，系统只校验不自动分摊，ADR-0014/0016） | `(shop_id, refund_id, seq)` |
 | inventory | `inventory_balances` | B | 按店库存 | `(shop_id, catalog_item_id)` |
@@ -81,7 +82,7 @@
 
 ## 3. 核心 DDL（PG 18.7 语法示例）
 
-以下示例刻意包含「复合外键把 `shop_id` 钉死」这一关键手法：明细无法通过外键挂到别家店的单据上。订单域的收款 / 退款按 [ADR-0013](../decisions/0013-payment-and-refund-ownership.md) 与 [ADR-0016](../decisions/0016-refund-source-and-topup-reversal.md) 定义：`payments.kind` 区分销售 / 充值 / 其他，`sale` 与 `topup` 由 CHECK 约束钉死订单 / 会员的填法；`payments` 与 `refunds` 的 `shift_id` / `operator_id` 记录动作发生时的班次与操作人（只持 ID、不加外键），退款归属不继承订单。`refunds.kind` 对齐原收款（`sale`/`topup`）、`order_id` 可空、`topup` 退款填 `member_id`；退款只退实际支付部分，**券不是支付渠道**、一律进 `order_price_adjustments`，故 `payment_entries` / `refund_entries` 的 `method` CHECK 不含 `coupon`（仅 `cash`/`balance`/`card`）。
+以下示例刻意包含「复合外键把 `shop_id` 钉死」这一关键手法：明细无法通过外键挂到别家店的单据上。订单域的收款 / 退款按 [ADR-0013](../decisions/0013-payment-and-refund-ownership.md) 与 [ADR-0016](../decisions/0016-refund-source-and-topup-reversal.md) 定义：`payments.kind` 区分销售 / 充值 / 其他，`sale` 与 `topup` 由 CHECK 约束钉死订单 / 会员的填法；`payments` 与 `refunds` 的 `shift_id` / `operator_id` 记录动作发生时的班次与操作人（只持 ID、不加外键），退款归属不继承订单。`refunds.kind` 对齐原收款（`sale`/`topup`）、`order_id` 可空、`topup` 退款填 `member_id`；退款只退实际支付部分，**券与抹零不是支付渠道**、一律进 `order_price_adjustments`。收款渠道由门店字典 `payment_methods` 配置（[ADR-0033](../decisions/0033-configurable-payment-methods.md)）：`payment_entries.method` / `refund_entries.method` 存字典 `code` 的**文本快照**，迁移 `00019` 起从三值 CHECK（`cash`/`balance`/`card`）放宽为「非空文本」，`coupon` / `rounding` 仍不进渠道；新行在收款时由应用层校验其属于本店启用字典，历史行的原文本不受字典改名 / 停用 / 删除影响。抹零在开单提交时录入、走 `type='rounding'` 让利冻结应付，`balance` 的会员扣减语义不变。
 
 ```sql
 -- +goose Up
@@ -255,6 +256,23 @@ CREATE INDEX idx_order_lines_shop_staff ON order_lines (shop_id, staff_id)
   WHERE staff_id IS NOT NULL;
 -- 注：catalog_items.type='service' 无法跨表 CHECK，由服务端在授予 / 指定 / 提交三处校验。
 
+-- ADR-0032（迁移 00018）：明细服务会话。加行时快照服务时长，记录开始 / 结束时间与
+-- 加时累计；行状态由时间戳派生（未开始 / 进行中 / 已结束），不设状态列。
+ALTER TABLE order_lines
+  ADD COLUMN duration_minutes   integer,
+  ADD COLUMN service_started_at timestamptz,
+  ADD COLUMN service_ended_at   timestamptz,
+  ADD COLUMN extra_count        integer NOT NULL DEFAULT 0,
+  ADD COLUMN extra_minutes      integer NOT NULL DEFAULT 0,
+  ADD CONSTRAINT ck_order_lines_duration CHECK (
+    duration_minutes IS NULL OR duration_minutes BETWEEN 1 AND 1440
+  ),
+  ADD CONSTRAINT ck_order_lines_service_time CHECK (
+    service_ended_at IS NULL
+    OR (service_started_at IS NOT NULL AND service_ended_at >= service_started_at)
+  ),
+  ADD CONSTRAINT ck_order_lines_extra CHECK (extra_count >= 0 AND extra_minutes >= 0);
+
 -- 同行组：多张各自绑卡的单据组成一组共同结算（ADR-0022）；不存金额，只做编排与派生合计
 -- status: open（可合并 / 拆分）→ closed（结算完毕或成员清空）/ cancelled（无成功支付时人工放弃）
 CREATE TABLE companion_groups (
@@ -290,6 +308,27 @@ CREATE UNIQUE INDEX uq_cgm_active_order ON companion_group_members (shop_id, ord
   WHERE left_at IS NULL;
 CREATE INDEX idx_cgm_shop_group ON companion_group_members (shop_id, group_id)
   WHERE left_at IS NULL;
+
+-- 门店收款方式字典（ADR-0033）：B 类店内行，展示 / 记账用渠道标签，不接第三方。
+-- 每店 seed 内置 cash / card / balance（builtin=true，不可删 / 不可改 code）。
+CREATE TABLE payment_methods (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  shop_id     bigint      NOT NULL,
+  public_id   uuid        NOT NULL DEFAULT uuidv7(),
+  code        text        NOT NULL,
+  name        text        NOT NULL,
+  sort_order  integer     NOT NULL DEFAULT 0,
+  status      text        NOT NULL DEFAULT 'active',
+  builtin     boolean     NOT NULL DEFAULT false,
+  version     integer     NOT NULL DEFAULT 1,
+  created_at  timestamptz NOT NULL DEFAULT now(),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT uq_payment_methods_shop_id   UNIQUE (shop_id, id),
+  CONSTRAINT uq_payment_methods_shop_code UNIQUE (shop_id, code),
+  CONSTRAINT ck_payment_methods_status    CHECK (status IN ('active','disabled')),
+  CONSTRAINT ck_payment_methods_code      CHECK (btrim(code) <> '')
+);
+CREATE INDEX idx_payment_methods_shop ON payment_methods (shop_id, sort_order, code);
 
 -- 收款：kind 区分销售 / 充值 / 其他（ADR-0013）；order_id 仅 sale 必填
 CREATE TABLE payments (
@@ -334,7 +373,9 @@ CREATE TABLE payment_entries (
   CONSTRAINT uq_payment_entries_shop_payment_seq UNIQUE (shop_id, payment_id, seq),
   CONSTRAINT fk_payment_entries_payment FOREIGN KEY (shop_id, payment_id)
               REFERENCES payments (shop_id, id),
-  CONSTRAINT ck_payment_entries_method CHECK (method IN ('cash','balance','card')),  -- 券是折扣不在此列（ADR-0016）
+  -- ADR-0033 / 迁移 00019：原三值 CHECK 已放宽为非空文本快照，值为本店 payment_methods.code；
+  -- 收款时应用层校验属于启用字典。券 / 抹零是让利不在此列（ADR-0016/0020）。
+  CONSTRAINT ck_payment_entries_method CHECK (btrim(method) <> ''),
   CONSTRAINT ck_payment_entries_amount CHECK (amount >= 0)
 );
 CREATE INDEX idx_payment_entries_shop_payment ON payment_entries (shop_id, payment_id);
@@ -420,7 +461,8 @@ CREATE TABLE refund_entries (
   CONSTRAINT uq_refund_entries_shop_refund_seq UNIQUE (shop_id, refund_id, seq),
   CONSTRAINT fk_refund_entries_refund FOREIGN KEY (shop_id, refund_id)
               REFERENCES refunds (shop_id, id),
-  CONSTRAINT ck_refund_entries_method CHECK (method IN ('cash','balance','card')),  -- 同上，只退实际支付部分
+  -- ADR-0033 / 迁移 00019：与 payment_entries 同步放宽为非空文本快照，只退实际支付部分
+  CONSTRAINT ck_refund_entries_method CHECK (btrim(method) <> ''),
   CONSTRAINT ck_refund_entries_amount CHECK (amount > 0)
 );
 CREATE INDEX idx_refund_entries_shop_refund ON refund_entries (shop_id, refund_id);

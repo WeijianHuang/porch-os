@@ -44,6 +44,36 @@ func TestValidStatus(t *testing.T) {
 	}
 }
 
+func TestValidState(t *testing.T) {
+	for _, s := range []string{"free", "reserved", "unassigned", "cleaning", "maintenance"} {
+		if !ValidState(s) {
+			t.Fatalf("ValidState(%q) = false", s)
+		}
+	}
+	for _, s := range []string{"occupied", "in_use", "", "FREE", "active"} {
+		if ValidState(s) {
+			t.Fatalf("ValidState(%q) = true", s)
+		}
+	}
+}
+
+func TestValidateType(t *testing.T) {
+	cases := []struct {
+		value string
+		want  error
+	}{
+		{"", nil},
+		{"沐足房", nil},
+		{"  ", ErrBadType},
+		{string(make([]rune, 41)), ErrBadType},
+	}
+	for _, tc := range cases {
+		if got := ValidateType(tc.value); !errors.Is(got, tc.want) {
+			t.Fatalf("ValidateType(%q) = %v, want %v", tc.value, got, tc.want)
+		}
+	}
+}
+
 func TestFloorLabel(t *testing.T) {
 	cases := map[int]string{-2: "B2", -1: "B1", 0: "GF", 1: "1F", 12: "12F"}
 	for floor, want := range cases {

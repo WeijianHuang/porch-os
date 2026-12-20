@@ -98,6 +98,11 @@ func NewRouter(store *postgres.Store, cfg config.Config) *gin.Engine {
 			one.GET("/staff-categories", h.ListStaffCategories)
 			one.POST("/staff-categories", h.CreateStaffCategory)
 			one.PATCH("/staff-categories/:categoryId", h.UpdateStaffCategory)
+			// Payment methods (ADR-0033): shop-scoped channel dictionary.
+			one.GET("/payment-methods", h.ListPaymentMethods)
+			one.POST("/payment-methods", h.CreatePaymentMethod)
+			one.PATCH("/payment-methods/:methodId", h.UpdatePaymentMethod)
+			one.DELETE("/payment-methods/:methodId", h.DeletePaymentMethod)
 			// Shift templates (ADR-0025): shop-scoped time templates, one per
 			// staff member. Distinct from the order-domain /shifts instances.
 			one.GET("/shift-templates", h.ListShiftTemplates)
@@ -133,6 +138,8 @@ func NewRouter(store *postgres.Store, cfg config.Config) *gin.Engine {
 			one.GET("/rooms/:roomId", h.GetRoom)
 			one.PATCH("/rooms/:roomId", h.UpdateRoom)
 			one.DELETE("/rooms/:roomId", h.DeleteRoom)
+			// ADR-0031: read-only unsettled orders + lines for the room popup.
+			one.GET("/rooms/:roomId/orders", h.ListRoomOrders)
 
 			// Scheduling engine (ADR-0012 / design/12): shop-scoped, reuses staff
 			// as executors and queue_staff.position as queue-local position.
@@ -165,6 +172,10 @@ func NewRouter(store *postgres.Store, cfg config.Config) *gin.Engine {
 			one.DELETE("/orders/:id/lines", h.RemoveOrderLine)
 			// Per-line executor reassignment (ADR-0023); service lines only.
 			one.PUT("/orders/:id/lines/:lineNo/staff", h.SetOrderLineStaff)
+			// Per-line service session (ADR-0032): start / end / extend.
+			one.POST("/orders/:id/lines/:lineNo/service/start", h.OrderLineServiceAction("start"))
+			one.POST("/orders/:id/lines/:lineNo/service/end", h.OrderLineServiceAction("end"))
+			one.POST("/orders/:id/lines/:lineNo/service/extend", h.OrderLineServiceAction("extend"))
 			one.POST("/orders/:id/submit", h.SubmitOrder)
 			one.POST("/orders/:id/payments", h.PayOrder)
 			one.POST("/orders/:id/refunds", h.SaleRefund)
